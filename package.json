@@ -1,0 +1,11 @@
+{
+  "name": "letting-go",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Max for Live device that finds and removes the dead weight in a Live set",
+  "scripts": {
+    "build": "node build.js",
+    "pretest": "node build.js",
+    "test": "node --test test/*.test.js"
+  }
+}

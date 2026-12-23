@@ -1,0 +1,17 @@
+# Live writes this folder into any directory you open in its browser.
+Ableton Folder Info/
+
+# macOS and Windows clutter
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Logs written by a trace build (node build.js --trace <file>)
+*.jsonl
+
+# The trace build and what it writes (node build.js --trace). It holds a
+# path on your own machine, so it stays out of the repository.
+trace/
