@@ -8,10 +8,10 @@ View.
 It never removes anything by itself. **Scan** lists what it found and changes
 nothing. **Let go** removes what is on that list, and one undo brings it back.
 
-> **Checked in Live 12.4.17 on macOS**, on a copy of one of Live's demo songs,
-> and tested against a simulated Live (184 tests). A few things could not be
-> tried there; see [Checked in Live](#checked-in-live). Try it on a copy of a
-> set first.
+> **Checked in Live 12.4.17 on macOS**, on copies of one of Live's demo songs
+> grown to 116 tracks, and tested against a simulated Live (193 tests). What
+> was tried and what was not is under [Checked in Live](#checked-in-live). Try
+> it on a copy of a set first.
 
 ## Requirements
 
@@ -145,27 +145,47 @@ deletes the tracks inside it.
 - **Routing is matched by name.** Two tracks with the same name can make the
   device keep an empty track that it could have removed. It never causes a
   removal.
-- **A large set takes a moment to scan.** Every clip slot and device is read;
-  Live's window does not respond until the scan is done. A scan of Live's
-  demo song (15 tracks, 13 scenes, about 150 devices) took 0.7 seconds.
+- **A large set takes a moment to scan.** Every clip slot and device is read,
+  and Live's window does not respond until the scan is done. Measured in Live:
+  about 0.5 seconds for 60 tracks with 550 devices, and about 1.1 seconds for
+  116 tracks with 1,080 devices. The first scan after a big change to the set
+  took longer, up to 6 seconds. Let go reads the set again before and after it
+  removes, so it takes longer than a scan: about 6 seconds on the 116-track
+  set to remove two empty tracks.
+- **The last line showing in the list can be cut in half.** The list scrolls.
 - **Two Let go passes in a row are one undo**, as described under Use.
 
 ### Checked in Live
 
 Done in Live 12.4.17 on macOS with the trace build described below, on a blank
-set and on a copy of one of Live's demo songs that had automation added to two
+set and on copies of one of Live's demo songs that had automation added to
 on/off switches. Live's audio engine was off throughout.
 
 What Live confirmed:
 
 - **It loads and draws.** The generated `.amxd` loads, the lists fill, and
-  the tab answers to the mouse.
+  the reasons in the Kept list can be read in full.
+- **The mouse works on everything.** Scan, Let go, the tab and a line in the
+  list were clicked; the line showed its track in Live. Scan and the tab made
+  no undo step. After a clicked Let go, one Cmd+Z brought both tracks back.
+  The build in `device/` was loaded and clicked as well.
 - **Live answers as expected.** Every property the scan reads came back in
   the form the script expects.
 - **An automated on/off keeps the device.** A switched-off device with
   Arrangement automation on its on/off was kept (`its on/off is automated`),
   on a track with no clip automation, while a plain switched-off device next
   to it was removed. After Let go the automated device was still there.
+- **Overridden automation keeps the device.** A rack whose on/off is automated
+  was switched off by hand, which lights Live's Re-Enable Automation button.
+  Live reports that as its second automation state; the rack was kept
+  (`its on/off is automated`) and was still there after Let go.
+- **A frozen track keeps its devices.** A switched-off device on a frozen
+  track moved from To go to Kept (`its track is frozen`), and a track frozen
+  between Scan and Let go was left alone (`1 had changed`).
+- **A device Live calls active is switched on.** The scan relies on this to
+  skip the switch of every device that is running. For all 553 devices of the
+  test set the two agreed; a device Live does not call active is always
+  judged by its own switch.
 - **An on/off driven from elsewhere keeps the device.** The demo song has
   ten switched-off devices whose switch Live reports as taken over, by rack
   macros; all were kept.
@@ -175,19 +195,19 @@ What Live confirmed:
   empty tracks; a group with the tracks inside it; a return nothing sends to;
   empty scenes at the bottom. Nothing failed and Live's log showed no errors.
 - **One undo brings a whole pass back**, and leaves the step before it alone.
+- **A large set.** The demo song was grown to 60 and then 116 tracks by
+  duplicating tracks; the times are under Limitations. The lists matched what
+  the smaller set gave, and Let go and undo worked there.
 - **Groups.** Live refused to delete the only track left in a group, which
   is why a group now goes as a whole and a group that stays keeps one track.
   Both were tried again in Live after the change.
 
 Not checked:
 
-- **The mouse on Scan and Let go.** Both buttons were pressed by sending
-  them a message; only the tab and the list were clicked with the mouse.
-- **The wider list.** The panel was seen in Live at its first width. The list
-  was widened afterwards and has not been looked at since.
-- **Overridden automation.** Live never reported that state during the check.
-- **Frozen tracks**, and a Max for Live device taking over a switch.
-- **A large set.** The longest scan measured is the one above.
+- **A Max for Live device taking over a switch.** Only rack macros were tried.
+- **With the audio engine on, or while the song plays.**
+- **A real project.** The large set was one demo song with its tracks
+  duplicated, so it had many racks but few kinds of device.
 - **Windows.**
 
 ## Development

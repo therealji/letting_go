@@ -543,6 +543,12 @@ if (typeof module !== 'undefined' && module.exports) {
  *   anything they are not sure about. Lists are read twice, as a count and as
  *   ids, and count as read only when the two agree.
  *
+ *   What a scan costs is not the reading but the aiming: turning the reader
+ *   to another object takes far longer than reading a property from the one
+ *   it is on (see aim). So each reader below asks an object everything it
+ *   wants to know before it moves on to what is inside, a scan aims at each
+ *   object once, and it gets there by the object's place in the set.
+ *
  * How it removes: by identity. Just before each deletion the thing's place is
  * looked up again from its id, so a deletion can never land on a neighbour.
  * Every deletion of one "Let go" is made in the same call; Live folds what
@@ -576,6 +582,8 @@ function createLettingGo(env) {
     var ready = false;
     var song = null;        // live_set, for its lists and for deleting
     var reader = null;      // one reusable object for every read by id
+    var reading = false;    // true while readSet runs
+    var aimed = null;       // while reading: the id the reader is aimed at
     var locator = null;     // for paths: this device, the view
     var snapshot = null;    // the set as last read
     var found = null;       // what the rules made of it: { go, stay }
@@ -642,9 +650,43 @@ function createLettingGo(env) {
         return s.split('&quot;').join('"');
     }
 
-    function point(api, id) {
-        api.id = parseInt(id, 10);
-        return api;
+    // The reader, aimed at the object with this id; throws when Live has no
+    // such object. That matters: asked about nothing, Live does not fail, it
+    // answers 1 to every question and 0 to every count, which reads like an
+    // empty list.
+    //
+    // Measured in Live 12.4 on a set of 550 devices: aiming by id takes
+    // 0.7 ms and by path ("live_set tracks 3 devices 0") 0.1 ms, while reading
+    // a property takes 0.04 ms. So during a scan the reader is not moved when
+    // it is on the object already, and goes by `path`, the object's place in
+    // the set, when the caller knows it. The id stays the judge: a path that
+    // leads anywhere else is dropped for the id. Outside a scan the reader
+    // always aims afresh and by id, since the set may have changed.
+    function aim(id, path) {
+        var key = String(parseInt(id, 10));
+        if (reading && aimed === key) { return reader; }
+        aimed = null;
+        if (reading && path) {
+            reader.goto(path);
+            if (String(reader.id) === key) {
+                aimed = key;
+                return reader;
+            }
+        }
+        reader.id = parseInt(id, 10);
+        if (String(reader.id) !== key) { throw new Error('Live has nothing with the id ' + key); }
+        aimed = key;
+        return reader;
+    }
+
+    // Before reading a child: turn the reader to it by its place. Whatever
+    // reads it next finds the reader there, or says that it could not read.
+    function step(id, path) {
+        try {
+            aim(id, path);
+        } catch (e) {
+            // the readers report it
+        }
     }
 
     // ------------------------------------------------------ reading Live
@@ -653,7 +695,7 @@ function createLettingGo(env) {
 
     function number(id, property) {
         try {
-            return toNumber(point(reader, id).get(property));
+            return toNumber(aim(id).get(property));
         } catch (e) {
             return null;
         }
@@ -667,7 +709,7 @@ function createLettingGo(env) {
     function nameOf(id) {
         var value;
         try {
-            value = point(reader, id).get('name');
+            value = aim(id).get('name');
         } catch (e) {
             return null;
         }
@@ -689,14 +731,18 @@ function createLettingGo(env) {
     }
 
     function ids(id, property) {
-        return idsVia(point(reader, id), property);
+        try {
+            return idsVia(aim(id), property);
+        } catch (e) {
+            return null;
+        }
     }
 
     // A single child, such as a track's mixer_device: its id, or null.
     function child(id, property) {
         var list;
         try {
-            list = parseIds(point(reader, id).get(property));
+            list = parseIds(aim(id).get(property));
         } catch (e) {
             return null;
         }
@@ -710,7 +756,7 @@ function createLettingGo(env) {
     function groupOf(id) {
         var value, n;
         try {
-            value = point(reader, id).get('group_track');
+            value = aim(id).get('group_track');
         } catch (e) {
             return undefined;
         }
@@ -725,7 +771,7 @@ function createLettingGo(env) {
     function routing(id, property) {
         var value, raw, parsed;
         try {
-            value = point(reader, id).get(property);
+            value = aim(id).get(property);
             raw = !isList(value) ? value : (value.length === 1 ? value[0] : joinFrom(value, 0));
             if (trace && rawRoutings.length < 12) { rawRoutings.push({ property: property, raw: String(raw).substring(0, 300) }); }
             parsed = (typeof raw === 'string') ? JSON.parse(raw) : raw;
@@ -739,34 +785,39 @@ function createLettingGo(env) {
         return null;
     }
 
-    function readDevices(parentId) {
-        var list = ids(parentId, 'devices');
+    // The devices with these ids (the `devices` of a track or chain, read by
+    // whoever was aimed at it); null when that list could not be read.
+    // The devices with these ids (the `devices` of a track or chain, read by
+    // whoever was aimed at it); null when that list could not be read.
+    // `parentPath` is where that track or chain is: "live_set tracks 3".
+    function readDevices(list, parentId, parentPath) {
         var out = [];
         var i;
         if (list === null) { return null; }
-        for (i = 0; i < list.length; i++) { out.push(readDevice(list[i], parentId)); }
+        for (i = 0; i < list.length; i++) { out.push(readDevice(list[i], parentId, parentPath + ' devices ' + i)); }
         return out;
     }
 
-    function readChains(deviceId) {
-        var chains = ids(deviceId, 'chains');
-        var returnChains = ids(deviceId, 'return_chains');
+    function readChains(chains, returnChains, devicePath) {
         var out = [];
-        var all, i, devices;
+        var all, i, path, name, devices;
         if (chains === null || returnChains === null) { return null; }
         all = chains.concat(returnChains);
         for (i = 0; i < all.length; i++) {
-            devices = readDevices(all[i]);
+            path = devicePath + (i < chains.length ? ' chains ' + i : ' return_chains ' + (i - chains.length));
+            step(all[i], path);
+            name = nameOf(all[i]) || '';
+            devices = readDevices(ids(all[i], 'devices'), all[i], path);
             if (devices === null) { return null; }
-            out.push({ id: all[i], name: nameOf(all[i]) || '', devices: devices });
+            out.push({ id: all[i], name: name, devices: devices });
         }
         return out;
     }
 
-    function readDevice(deviceId, parentId) {
+    function readDevice(deviceId, parentId, path) {
         var device = {
             id: deviceId,
-            name: nameOf(deviceId),
+            name: null,
             parentId: parentId,
             on: null,
             automation: null,
@@ -774,10 +825,24 @@ function createLettingGo(env) {
             state: null,
             chains: []
         };
-        var parameters = ids(deviceId, 'parameters');
-        var value, racks;
+        var active, racks, chains, returnChains, parameters, value;
 
-        if (parameters !== null && parameters.length) {
+        // First all that is asked of the device itself (see aim).
+        step(deviceId, path);
+        device.name = nameOf(deviceId);
+        active = flag(deviceId, 'is_active');
+        racks = flag(deviceId, 'can_have_chains');
+        chains = (racks === true) ? ids(deviceId, 'chains') : null;
+        returnChains = (racks === true) ? ids(deviceId, 'return_chains') : null;
+        parameters = (active === true) ? null : ids(deviceId, 'parameters');
+
+        if (active === true) {
+            // Live calls a device active only when it and every rack around
+            // it is switched on, so there is no need to look at its switch.
+            // Anything else ("off", or no answer) is settled by the switch.
+            device.on = true;
+        } else if (parameters !== null && parameters.length) {
+            step(parameters[0], path + ' parameters 0');
             value = number(parameters[0], 'value');
             if (value !== null && value !== 0) {
                 device.on = true;
@@ -790,9 +855,8 @@ function createLettingGo(env) {
             }
         }
 
-        racks = flag(deviceId, 'can_have_chains');
         if (racks === true) {
-            device.chains = readChains(deviceId);
+            device.chains = readChains(chains, returnChains, path);
         } else if (racks === null) {
             device.chains = null;
         }
@@ -807,7 +871,7 @@ function createLettingGo(env) {
         var info;
         if (lanes !== null) { return lanes; }
         try {
-            info = point(reader, id).info;
+            info = aim(id).info;
         } catch (e) {
             return null;
         }
@@ -816,41 +880,47 @@ function createLettingGo(env) {
         return (info.indexOf('take_lanes') === -1) ? [] : null;
     }
 
-    function readClips(track) {
+    function readClips(track, path) {
+        // The three lists first, while the reader is on the track (see aim).
         var slots = ids(track.id, 'clip_slots');
+        var arrangement = ids(track.id, 'arrangement_clips');
+        var lanes = takeLanes(track.id);
         var sure = slots !== null;
         var hasClips = false;
         var hasEnvelopes = false;
-        var i, j, has, clip, envelopes, arrangement, lanes, taken;
+        var i, j, has, clip, envelopes, taken;
 
         for (i = 0; sure && i < slots.length && !hasEnvelopes; i++) {
+            step(slots[i], path + ' clip_slots ' + i);
             has = flag(slots[i], 'has_clip');
             if (has === null) { sure = false; }
             if (has !== true) { continue; }
             hasClips = true;
             clip = child(slots[i], 'clip');
+            if (clip !== null) { step(clip, path + ' clip_slots ' + i + ' clip'); }
             envelopes = (clip === null) ? null : flag(clip, 'has_envelopes');
             if (envelopes === null) { sure = false; }
             if (envelopes === true) { hasEnvelopes = true; }
         }
         if (!hasEnvelopes) {
-            arrangement = ids(track.id, 'arrangement_clips');
             if (arrangement === null) { sure = false; }
             for (i = 0; arrangement !== null && i < arrangement.length && !hasEnvelopes; i++) {
                 hasClips = true;
+                step(arrangement[i], path + ' arrangement_clips ' + i);
                 envelopes = flag(arrangement[i], 'has_envelopes');
                 if (envelopes === null) { sure = false; }
                 if (envelopes === true) { hasEnvelopes = true; }
             }
         }
         if (!hasEnvelopes) {
-            lanes = takeLanes(track.id);
             if (lanes === null) { sure = false; }
             for (i = 0; lanes !== null && i < lanes.length && !hasEnvelopes; i++) {
+                step(lanes[i], path + ' take_lanes ' + i);
                 taken = ids(lanes[i], 'arrangement_clips');
                 if (taken === null) { sure = false; continue; }
                 for (j = 0; j < taken.length && !hasEnvelopes; j++) {
                     hasClips = true;
+                    step(taken[j], path + ' take_lanes ' + i + ' arrangement_clips ' + j);
                     envelopes = flag(taken[j], 'has_envelopes');
                     if (envelopes === null) { sure = false; }
                     if (envelopes === true) { hasEnvelopes = true; }
@@ -862,13 +932,16 @@ function createLettingGo(env) {
         track.hasEnvelopes = hasEnvelopes ? true : (sure ? false : null);
     }
 
-    function readSends(trackId) {
-        var mixer = child(trackId, 'mixer_device');
-        var list = (mixer === null) ? null : ids(mixer, 'sends');
+    // `mixer` is the id of the track's mixer_device, or null.
+    function readSends(mixer, path) {
         var out = [];
-        var i;
+        var list, i;
+        if (mixer === null) { return null; }
+        step(mixer, path);
+        list = ids(mixer, 'sends');
         if (list === null) { return null; }
         for (i = 0; i < list.length; i++) {
+            step(list[i], path + ' sends ' + i);
             out.push({
                 value: number(list[i], 'value'),
                 min: number(list[i], 'min'),
@@ -878,11 +951,11 @@ function createLettingGo(env) {
         return out;
     }
 
-    // kind: 'track', 'return' or 'master'
-    function readTrack(id, kind) {
+    // kind: 'track', 'return' or 'master'; path: "live_set tracks 3"
+    function readTrack(id, kind, path) {
         var track = {
             id: id,
-            name: nameOf(id),
+            name: null,
             isGroup: false,
             groupId: null,
             armed: false,
@@ -895,8 +968,12 @@ function createLettingGo(env) {
             sends: [],
             devices: null
         };
-        var canArm;
+        var mixer = null;
+        var canArm, devices;
 
+        // First all that is asked of the track itself (see aim) ...
+        step(id, path);
+        track.name = nameOf(id);
         if (kind === 'track') {
             track.isGroup = flag(id, 'is_foldable');
             track.groupId = groupOf(id);
@@ -905,7 +982,6 @@ function createLettingGo(env) {
                 track.armed = (canArm === false) ? false : ((canArm === true) ? flag(id, 'arm') : null);
                 track.monitoring = number(id, 'current_monitoring_state');
                 track.frozen = flag(id, 'is_frozen');
-                readClips(track);
                 track.inputFrom = routing(id, 'input_routing_type');
             } else if (track.isGroup === null) {
                 track.armed = null;
@@ -917,9 +993,14 @@ function createLettingGo(env) {
         }
         if (kind !== 'master') {
             track.outputTo = routing(id, 'output_routing_type');
-            track.sends = readSends(id);
+            mixer = child(id, 'mixer_device');
         }
-        track.devices = readDevices(id);
+        devices = ids(id, 'devices');
+
+        // ... then what hangs off it: its clips, its sends, its devices.
+        if (kind === 'track' && track.isGroup === false) { readClips(track, path); }
+        if (kind !== 'master') { track.sends = readSends(mixer, path + ' mixer_device'); }
+        track.devices = readDevices(devices, id, path);
         return track;
     }
 
@@ -935,6 +1016,17 @@ function createLettingGo(env) {
     }
 
     function readSet() {
+        reading = true;
+        aimed = null;
+        try {
+            return readAll();
+        } finally {
+            reading = false;
+            aimed = null;
+        }
+    }
+
+    function readAll() {
         var out = { ownDeviceId: ownDeviceId(), tracks: [], returns: [], master: null, scenes: [] };
         var tracks = idsVia(song, 'tracks');
         var returns = idsVia(song, 'return_tracks');
@@ -945,10 +1037,11 @@ function createLettingGo(env) {
             throw new Error('Live did not list the tracks, returns or scenes');
         }
         rawRoutings = [];
-        for (i = 0; i < tracks.length; i++) { out.tracks.push(readTrack(tracks[i], 'track')); }
-        for (i = 0; i < returns.length; i++) { out.returns.push(readTrack(returns[i], 'return')); }
-        if (master.length === 1) { out.master = readTrack(master[0], 'master'); }
+        for (i = 0; i < tracks.length; i++) { out.tracks.push(readTrack(tracks[i], 'track', 'live_set tracks ' + i)); }
+        for (i = 0; i < returns.length; i++) { out.returns.push(readTrack(returns[i], 'return', 'live_set return_tracks ' + i)); }
+        if (master.length === 1) { out.master = readTrack(master[0], 'master', 'live_set master_track'); }
         for (i = 0; i < scenes.length; i++) {
+            step(scenes[i], 'live_set scenes ' + i);
             out.scenes.push({
                 id: scenes[i],
                 name: nameOf(scenes[i]),
@@ -977,7 +1070,7 @@ function createLettingGo(env) {
             var entry = { what: what, property: property };
             var api;
             try {
-                api = point(reader, id);
+                api = aim(id);
                 entry.get = (property === 'info') ? api.info : api.get(property);
                 entry.get = JSON.stringify(entry.get);
                 if (entry.get !== undefined && entry.get.length > 260) { entry.get = entry.get.substring(0, 260) + ' ...'; }
@@ -985,7 +1078,7 @@ function createLettingGo(env) {
                 entry.getError = String(e);
             }
             if (counted) {
-                try { entry.count = point(reader, id).getcount(property); } catch (e2) { entry.countError = String(e2); }
+                try { entry.count = aim(id).getcount(property); } catch (e2) { entry.countError = String(e2); }
             }
             out.push(entry);
         }
@@ -1088,7 +1181,7 @@ function createLettingGo(env) {
         if (list === null) { return false; }
         index = list.indexOf(entry.id);
         if (index === -1) { return true; }
-        point(reader, entry.parentId).call('delete_device', index);
+        aim(entry.parentId).call('delete_device', index);
         list = ids(entry.parentId, 'devices');
         return list !== null && list.indexOf(entry.id) === -1;
     }

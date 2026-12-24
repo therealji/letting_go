@@ -822,12 +822,136 @@ describe('a large set', () => {
     assert.equal(press('scan'), '61 to go');     // 50 devices, 1 return, 10 scenes
     const questions = live.calls.get + live.calls.getcount;
     assert.ok(questions < 40000, `${questions} reads for 200 tracks`);
+    const aims = [...live.aims.values()].reduce((sum, times) => sum + times, 0);
+    assert.ok(aims <= live.objects.size, `aimed ${aims} times at ${live.objects.size} objects`);
     assert.ok(Date.now() - started < 3000);
     assert.equal(press('letGo'), 'Removed 61');
     assert.equal(live.returnNames().join(), 'Reverb');
     assert.equal(live.deviceNames().filter((name) => name.endsWith('Utility')).length, 0);
     assert.equal(live.undo(), 61);
   });
+});
+
+describe('what a scan asks of Live', () => {
+  // Turning the reader to another object is the slow part of reading Live
+  // (0.3 ms against 0.04 ms for a property, measured in Live 12.4).
+  const busy = () => ({
+    tracks: [
+      track('Bass', {
+        id: 'bass', clips: [0, 2], envelopes: [2], arrangement: 2, takeLanes: [2, 0], sends: [0.4, 0],
+        devices: [
+          off('EQ Eight', { automation: 1 }),
+          on('Saturator', { id: 'saturator' }),
+          rack('Bass Rack', [
+            chain('Clean', [on('Compressor'), off('Utility', { id: 'utility' })]),
+            chain('Dirty', [rack('Inner', [chain('A', [on('Erosion', { id: 'erosion' })])], { on: false })]),
+          ], { returnChains: [chain('Verb', [on('Reverb')])] }),
+        ],
+      }),
+      group('Drums', [track('Kick', { clips: 1, devices: [on('Drum Rack', { chains: [chain('C1', [on('Simpler')])] })] }), track('Spare')]),
+      track('Idea', { arrangement: 1 }),
+    ],
+    returns: [ret('Reverb', { devices: [on('Reverb')] }), ret('Delay', { devices: [off('Delay')] })],
+    master: { devices: [on('Limiter')] },
+    scenes: 5,
+  });
+
+  it('aims at each object once, by its place in the set', () => {
+    const { live, press } = boot(busy());
+    live.aims.clear();
+    press('scan');
+    const again = [...live.aims].filter(([, times]) => times > 1).map(([id]) => live.objects.get(id).type);
+    assert.deepEqual(again, []);
+    assert.ok(live.aims.size > 60, `${live.aims.size} objects read`);
+    assert.equal(live.calls.byPath, live.aims.size);
+    assert.equal(live.calls.byId, 0);
+  });
+
+  for (const paths of [false, 'elsewhere']) {
+    it(`goes by id when a path leads ${paths === false ? 'nowhere' : 'to something else'}`, () => {
+      const usual = boot(busy());
+      usual.press('scan');
+      const { live, press, toGo, kept } = boot(busy(), { options: { paths } });
+      press('scan');
+      assert.deepEqual(toGo(), usual.toGo());
+      assert.deepEqual(kept(), usual.kept());
+      assert.ok(live.calls.byId > 60);
+      assert.equal(press('letGo'), usual.press('letGo'));
+      assert.deepEqual(live.deviceNames(), usual.live.deviceNames());
+    });
+  }
+
+  it('reads nothing from an object Live cannot find, and keeps it', () => {
+    // Asked about nothing, Live answers 1 to every question and 0 to every
+    // count: an empty track with no clips, were anyone to believe it.
+    const { live, press, toGo, kept } = boot(busy());
+    const find = live.aimAt.bind(live);
+    live.aimAt = (id) => (id === live.ids.bass ? null : find(id));
+    const devices = live.deviceNames();
+    press('scan');
+    assert.deepEqual(toGo().filter((line) => line.includes('Bass')), []);
+    // Spare is empty, but who can say that Bass is not routed to it?
+    assert.deepEqual(kept().filter((line) => line.startsWith('Track')), ['Track Spare: could not read the routing of ']);
+    press('letGo');
+    assert.equal(live.names().includes('Bass'), true);
+    assert.deepEqual(live.deviceNames().filter((name) => name.startsWith('Bass')), devices.filter((name) => name.startsWith('Bass')));
+    assert.deepEqual(live.violations, []);     // nothing was asked of the missing track
+  });
+
+  it('aims afresh once the scan is over', () => {
+    const { live, press } = boot(busy());
+    press('scan');
+    live.aims.clear();
+    press('scan');
+    assert.ok(live.aims.size > 60);
+    assert.equal(Math.max(...live.aims.values()), 1);
+  });
+
+  it('takes Live\'s word that a device is on, and looks at the switch of any other', () => {
+    const { live, press, toGo, kept } = boot(busy());
+    const asked = [];
+    live.silence((object, property) => { asked.push(`${object.id} ${property}`); return false; });
+    press('scan');
+    assert.equal(asked.includes(`${live.ids.saturator} is_active`), true);
+    assert.equal(asked.includes(`${live.ids.saturator} parameters`), false);
+    assert.equal(asked.includes(`${live.ids.utility} parameters`), true);
+    // Erosion is switched on, inside a rack that is off: not active, yet not off.
+    assert.equal(asked.includes(`${live.ids.erosion} parameters`), true);
+    assert.deepEqual(toGo(), [
+      'Delay > Delay: switched off',
+      'Track Spare: no clips, no devices',
+      'Scene 4: empty, below the last clip',
+      'Scene 5: empty, below the last clip',
+    ]);
+    assert.deepEqual(kept(), [
+      'Bass > EQ Eight: its on/off is automated',
+      'Bass > Bass Rack > Clean > Utility: a clip on its track has automation',
+      'Bass > Bass Rack > Dirty > Inner: a clip on its track has automation',
+      'Return Delay: a clip on Bass has automation',
+    ]);
+  });
+
+  for (const isActive of [true, false, 'always']) {
+    it(`reads the same set whatever Live says about active devices (${isActive})`, () => {
+      const usual = boot(busy());
+      usual.press('scan');
+      const { live, press, toGo, kept } = boot(busy(), { options: { isActive } });
+      press('scan');
+      if (isActive === 'always') {
+        // Every device counts as switched on, so none is listed: wrong, but on the safe side.
+        const devices = (lines) => lines.filter((line) => line.includes(' > '));
+        assert.deepEqual(devices(toGo()), []);
+        assert.deepEqual(devices(kept()), []);
+        const before = live.deviceNames();
+        press('letGo');
+        assert.deepEqual(live.deviceNames(), before);
+      } else {
+        assert.deepEqual(toGo(), usual.toGo());
+        assert.deepEqual(kept(), usual.kept());
+        assert.deepEqual(live.violations, []);
+      }
+    });
+  }
 });
 
 describe('the trace build', () => {

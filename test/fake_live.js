@@ -10,7 +10,8 @@
 // It also keeps Live's rules and records every breach in `violations`:
 // deleting at a place that does not exist, deleting the last track or scene,
 // deleting the only track in a group, deleting a device on a frozen track,
-// and reading an object that is gone.
+// and reading an object that is gone (which Live answers with 1, and with 0
+// for a count, as if nothing were wrong).
 // Every deletion is written to `deleted`, so a test can check exactly what
 // went and that nothing else did.
 //
@@ -23,6 +24,16 @@
 //                      'refuse' (Live 12.4: nothing happens, and Max logs
 //                      "Couldn't delete track"), 'keep' (the group stays,
 //                      empty) or 'drop' (the group goes with it)
+//   isActive           what a device's `is_active` says: true (Live's way: 1
+//                      when the device and every rack around it is on),
+//                      false (there is no such property) or 'always' (1 for
+//                      every device, switched off or not)
+//   paths              where a path such as "live_set tracks 0 devices 1"
+//                      leads: true (to that device), false (nowhere) or
+//                      'elsewhere' (to some other object)
+//
+// `aims` counts how often a LiveAPI object was turned to each object, which
+// is the slow part of reading Live; `calls.byPath` and `calls.byId` say how.
 //
 // `silence(test)` makes Live give no answer for the reads `test(object,
 // property)` picks out, the way a property that is not there behaves.
@@ -32,7 +43,7 @@ const VIEW_ID = 2;
 
 class FakeLive {
   constructor(options = {}) {
-    this.options = { routing: 'json', undoGroupsByTurn: true, lastInGroup: 'refuse', ...options };
+    this.options = { routing: 'json', undoGroupsByTurn: true, lastInGroup: 'refuse', isActive: true, paths: true, ...options };
     this.objects = new Map();
     this.nextId = 10;
     this.song = { type: 'song', id: SONG_ID };
@@ -52,7 +63,8 @@ class FakeLive {
     this.statuses = [];
     this.lists = [];
     this.violations = [];
-    this.calls = { created: 0, get: 0, getcount: 0, set: 0, call: 0 };
+    this.calls = { created: 0, get: 0, getcount: 0, set: 0, call: 0, byPath: 0, byId: 0 };
+    this.aims = new Map();    // id -> how often something aimed at it
     this.silenced = null;
   }
 
@@ -215,6 +227,27 @@ class FakeLive {
     return this.scenes.length;
   }
 
+  /** Is this device switched on, and every rack around it too? */
+  isActive(device) {
+    const isOn = (d) => d.parameters[0].name !== 'Device On' || d.parameters[0].value !== 0;
+    const find = (devices, around) => {
+      for (const d of devices) {
+        const here = around && isOn(d);
+        if (d === device) return here;
+        for (const chain of [...(d.chains || []), ...(d.returnChains || [])]) {
+          const inner = find(chain.devices, here);
+          if (inner !== undefined) return inner;
+        }
+      }
+      return undefined;
+    };
+    for (const track of [...this.tracks, ...this.returns, this.master]) {
+      const answer = find(track.devices, true);
+      if (answer !== undefined) return answer;
+    }
+    return false;
+  }
+
   sceneIsEmpty(index) {
     return this.tracks.every((track) => !track.slots[index] || track.slots[index].clip === null);
   }
@@ -272,12 +305,30 @@ class FakeLive {
   }
 
   resolve(path) {
-    let match;
     if (path === 'live_set') return this.song;
     if (path === 'live_set view') return this.view;
     if (path === 'this_device') return this.own;
-    if ((match = /^id (\d+)$/.exec(path))) return this.objects.get(Number(match[1])) || null;
-    throw new Error(`fake Live does not know the path "${path}"`);
+    if (/^id \d+$/.test(path)) return null;          // Live's goto does not take an id
+    const words = path.split(' ');
+    if (words[0] !== 'live_set') throw new Error(`fake Live does not know the path "${path}"`);
+    this.calls.byPath++;
+    let target = this.song;
+    if (this.options.paths === false) target = null;
+    if (this.options.paths === 'elsewhere') target = this.master;
+    for (let i = 1; i < words.length && target && this.options.paths === true; i++) {
+      const list = this.children(target, words[i]);
+      if (list !== undefined) target = list[Number(words[++i])];
+      else if (target.type === 'song' && words[i] === 'master_track') target = this.master;
+      else if (target.type === 'track' && words[i] === 'mixer_device') target = target.mixer;
+      else if (target.type === 'slot' && words[i] === 'clip') target = target.clip;
+      else target = null;
+    }
+    return target ? this.aimAt(target.id) : null;
+  }
+
+  aimAt(id) {
+    this.aims.set(id, (this.aims.get(id) || 0) + 1);
+    return this.objects.get(id) || null;
   }
 
   idList(objects) {
@@ -329,7 +380,7 @@ class FakeLive {
   read(target, property) {
     if (!this.alive(target)) {
       this.violations.push(`read "${property}" from an object that is gone`);
-      return undefined;
+      return 1;
     }
     if (this.silenced && this.silenced(target, property)) return undefined;
 
@@ -361,6 +412,9 @@ class FakeLive {
       case 'clip.has_envelopes': return [target.envelopes ? 1 : 0];
       case 'device.class_name': return [target.className];
       case 'device.can_have_chains': return [target.chains === null ? 0 : 1];
+      case 'device.is_active':
+        if (this.options.isActive === false) return this.unavailable(target, property);
+        return [this.options.isActive === 'always' || this.isActive(target) ? 1 : 0];
       case 'parameter.value': return [target.value];
       case 'parameter.min': return [target.min];
       case 'parameter.max': return [target.max];
@@ -379,7 +433,7 @@ class FakeLive {
   count(target, property) {
     if (!this.alive(target)) {
       this.violations.push(`counted "${property}" of an object that is gone`);
-      return undefined;
+      return 0;
     }
     if (this.silenced && this.silenced(target, property)) return undefined;
     const list = this.children(target, property);
@@ -541,7 +595,8 @@ class FakeLive {
       }
 
       set id(value) {
-        this._target = live.objects.get(Number(value)) || { id: Number(value), type: 'gone' };
+        live.calls.byId++;
+        this._target = live.aimAt(Number(value)) || { id: Number(value), type: 'gone' };
       }
 
       /** Live's description of the object: its type, children and properties. */
