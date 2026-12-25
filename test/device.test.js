@@ -23,7 +23,7 @@ const patcher = () => JSON.parse(onDisk('LettingGo.maxpat').toString('utf8')).pa
 const boxesOf = (p) => p.boxes.map((entry) => entry.box);
 const firstWord = (box) => (box.maxclass === 'newobj' ? atoms(box.text)[0] : box.maxclass);
 
-const ALL_ON = { devices: true, tracks: true, returns: true, scenes: true, lockMarker: '*' };
+const ALL_ON = { devices: true, tracks: true, returns: true, scenes: true, clips: true, lockMarker: '*' };
 
 const lives = [];
 const maxes = [];
@@ -95,7 +95,7 @@ describe('the files in device/', () => {
 describe('LettingGo.maxpat', () => {
   it('has a switch for each kind of dead weight, all on to begin with', () => {
     const boxes = boxesOf(patcher());
-    assert.deepEqual(patch.SWITCHES.map((control) => control.name), ['devices', 'tracks', 'returns', 'scenes']);
+    assert.deepEqual(patch.SWITCHES.map((control) => control.name), ['devices', 'tracks', 'returns', 'scenes', 'clips']);
     for (const control of patch.SWITCHES) {
       const box = boxes.find((candidate) => candidate.varname === `lg_${control.name}`);
       assert.ok(box, control.name);
@@ -106,6 +106,19 @@ describe('LettingGo.maxpat', () => {
       assert.deepEqual([saved.parameter_initial_enable, saved.parameter_initial], [1, [1]]);
       assert.equal(saved.parameter_invisible, 1, 'saved with the set, not automated');
     }
+  });
+
+  it('gives muted clips a switch of their own, a row wide, above the lock menu', () => {
+    const boxes = boxesOf(patcher());
+    const named = (name) => boxes.find((candidate) => candidate.varname === `lg_${name}`);
+    assert.equal(named('clips').text, 'Muted clips');
+    assert.equal(named('clips').texton, 'Muted clips');
+    const [x, y, width, height] = named('clips').presentation_rect;
+    const [left, , , ] = named('devices').presentation_rect;
+    const [right, , rightWidth] = named('tracks').presentation_rect;
+    assert.deepEqual([x, x + width], [left, right + rightWidth]);
+    assert.ok(y + height <= named('lock').presentation_rect[1]);
+    assert.ok(y >= named('scenes').presentation_rect[1] + named('scenes').presentation_rect[3]);
   });
 
   it('has the lock menu, the tab for the two lists, and two buttons', () => {
@@ -319,7 +332,7 @@ describe('the device, run in a mini Max against a fake Live', () => {
     const stored = { lg_devices: 0, lg_scenes: 0, lg_lock: 2, lg_view: 1 };
     for (const controlsSpeak of [true, false]) {
       const { report } = device(messy(), { stored, controlsSpeak });
-      assert.deepEqual(report().settings, { devices: false, tracks: true, returns: true, scenes: false, lockMarker: '~' });
+      assert.deepEqual(report().settings, { devices: false, tracks: true, returns: true, scenes: false, clips: true, lockMarker: '~' });
       assert.equal(report().view, 'stay');
     }
   });

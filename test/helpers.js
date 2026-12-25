@@ -10,7 +10,11 @@
 // The last argument of each may carry `id`, an alias to find the thing by
 // afterwards: live.thing('kick').
 
-/** A track. Options: clips, envelopes, arrangement, arrangementEnvelopes, devices, arm, monitoring, input, output, sends, sendAutomation, frozen, id. */
+/**
+ * A track. Options: clips, envelopes, arrangement, arrangementEnvelopes, devices, arm, monitoring, input, output, sends,
+ * sendAutomation, frozen, id; and for clips: muted, clipNames, clipIds, arrangementMuted, arrangementNames,
+ * arrangementStarts, arrangementIds, takeLanes, takeLaneMuted.
+ */
 const track = (name, options = {}) => ({ name, ...options });
 
 /** A group track holding `children`. */

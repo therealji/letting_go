@@ -550,6 +550,105 @@ describe('scenes', () => {
   });
 });
 
+// ---- clips -------------------------------------------------------------------
+
+describe('a muted clip', () => {
+  /** A muted clip in the Arrangement, starting at `start` beats. */
+  const parked = (start, o = {}) => ({ id: id(), name: '', where: 'arrangement', slotId: null, scene: null, start, ...o });
+  /** A muted clip in the Session, in the slot of scene `scene`. */
+  const inSlot = (scene, o = {}) => ({ id: id(), name: '', where: 'session', slotId: id(), scene, start: null, ...o });
+  const bass = (clips, o = {}) => trk('Bass', { mutedClips: clips, ...o });
+  const set = (clips, track, o = {}) => snap({ beatsPerBar: 4, tracks: [bass(clips, track)], ...o });
+
+  it('goes, from the Session and from the Arrangement, and says where it is', () => {
+    const clips = [inSlot(3, { name: 'Old riff' }), parked(64, { name: 'Take 2' }), parked(0)];
+    assert.deepEqual(sorted(set(clips)), {
+      go: ['Bass > Old riff (scene 3): muted', 'Bass > Take 2 (bar 17): muted', 'Bass > Clip (bar 1): muted'],
+      stay: [],
+    });
+  });
+
+  it('remembers its track, where it is, and the slot that holds it', () => {
+    const clips = [inSlot(2), parked(8)];
+    const track = bass(clips);
+    const [first, second] = rules.sort(snap({ tracks: [track] })).go;
+    assert.deepEqual([first.kind, first.id, first.hostId, first.where, first.slotId],
+      ['clip', clips[0].id, track.id, 'session', clips[0].slotId]);
+    assert.deepEqual([second.kind, second.id, second.hostId, second.where, second.slotId],
+      ['clip', clips[1].id, track.id, 'arrangement', undefined]);
+  });
+
+  it('counts bars with the time signature of the song', () => {
+    const place = (start, beatsPerBar) => sorted(set([parked(start)], {}, { beatsPerBar })).go[0];
+    assert.equal(place(0, 4), 'Bass > Clip (bar 1): muted');
+    assert.equal(place(3.99, 4), 'Bass > Clip (bar 1): muted');
+    assert.equal(place(4, 4), 'Bass > Clip (bar 2): muted');
+    assert.equal(place(6, 3), 'Bass > Clip (bar 3): muted');          // 3/4, or 6/8
+    assert.equal(place(7, 3.5), 'Bass > Clip (bar 3): muted');        // 7/8
+    assert.equal(place(64, null), 'Bass > Clip (beat 65): muted');    // Live did not say
+    assert.equal(place(64, 0), 'Bass > Clip (beat 65): muted');
+    assert.equal(place(null, 4), 'Bass > Clip (Arrangement): muted');
+  });
+
+  it('stays when its name ends with the lock marker', () => {
+    assert.deepEqual(sorted(set([parked(0, { name: 'Take 2*' }), parked(16, { name: 'Take 3 * ' })])), {
+      go: [],
+      stay: ['Bass > Take 2* (bar 1): locked', 'Bass > Take 3 * (bar 5): locked'],
+    });
+    assert.deepEqual(sorted(set([parked(0, { name: 'Take 2!' })]), { lockMarker: '!' }).stay, ['Bass > Take 2! (bar 1): locked']);
+    assert.deepEqual(sorted(set([parked(0, { name: 'Take 2*' })]), { lockMarker: '' }).go, ['Bass > Take 2* (bar 1): muted']);
+  });
+
+  it('stays when its track is locked', () => {
+    assert.deepEqual(sorted(snap({ tracks: [trk('Bass*', { mutedClips: [inSlot(1)] })] })), {
+      go: [], stay: ['Bass* > Clip (scene 1): its track is locked'],
+    });
+  });
+
+  it('stays when its track is frozen, or would not say', () => {
+    assert.deepEqual(sorted(set([parked(0)], { frozen: true })).stay, ['Bass > Clip (bar 1): its track is frozen']);
+    assert.deepEqual(sorted(set([parked(0)], { frozen: null })).stay, ['Bass > Clip (bar 1): could not read its track']);
+  });
+
+  it('stays when a name could not be read', () => {
+    assert.deepEqual(sorted(set([parked(0, { name: null })])).stay, ['Bass > Clip (bar 1): could not read its name']);
+    assert.deepEqual(sorted(snap({ tracks: [trk(null, { mutedClips: [parked(0)] })] })).stay, [' > Clip (beat 1): could not read its name']);
+  });
+
+  it('is not listed at all when there is no saying where it is', () => {
+    const lost = [parked(0, { where: undefined }), parked(0, { where: 'take lane' }), inSlot(1, { slotId: null })];
+    assert.deepEqual(sorted(set(lost)), { go: [], stay: [] });
+  });
+
+  it('does not make its track dead weight in the same pass', () => {
+    // No devices, and its only clip is muted: still a track with a clip.
+    assert.deepEqual(sorted(set([inSlot(1)])), { go: ['Bass > Clip (scene 1): muted'], stay: [] });
+  });
+
+  it('is left alone when clips are not looked for', () => {
+    assert.deepEqual(sorted(set([inSlot(1), parked(0)]), { clips: false }), { go: [], stay: [] });
+  });
+
+  it('comes after everything else in the lists, track by track', () => {
+    const tracks = [
+      trk('Bass', { devices: [dev('Utility')], mutedClips: [parked(16), inSlot(1, { name: 'Keep*' })] }),
+      empty('Idea'),
+      trk('Vox', { mutedClips: [inSlot(2)] }),
+    ];
+    const found = rules.sort(snap({ beatsPerBar: 4, tracks, scenes: [scene({ empty: false }), scene()] }));
+    assert.deepEqual(lines(found.go), [
+      'Bass > Utility: switched off',
+      'Track Idea: no clips, no devices',
+      'Scene 2: empty, below the last clip',
+      'Bass > Clip (bar 5): muted',
+      'Vox > Clip (scene 2): muted',
+    ]);
+    assert.deepEqual(lines(found.stay), ['Bass > Keep* (scene 1): locked']);
+    assert.deepEqual(rules.count(found.go), { device: 1, track: 1, return: 0, scene: 1, clip: 2, total: 5 });
+    assert.equal(rules.line(found.go[3]), 'Bass > Clip (bar 5): muted');
+  });
+});
+
 // ---- the whole ---------------------------------------------------------------
 
 describe('sort', () => {
@@ -578,8 +677,8 @@ describe('sort', () => {
 
   it('counts what it found by kind, groups among the tracks', () => {
     const { go, stay } = rules.sort(messy());
-    assert.deepEqual(rules.count(go), { device: 2, track: 1, return: 1, scene: 1, total: 5 });
-    assert.deepEqual(rules.count(stay), { device: 1, track: 0, return: 0, scene: 0, total: 1 });
+    assert.deepEqual(rules.count(go), { device: 2, track: 1, return: 1, scene: 1, clip: 0, total: 5 });
+    assert.deepEqual(rules.count(stay), { device: 1, track: 0, return: 0, scene: 0, clip: 0, total: 1 });
     assert.equal(rules.count([{ kind: 'group' }, { kind: 'track' }]).track, 2);
   });
 
@@ -593,7 +692,7 @@ describe('sort', () => {
 
   it('looks for everything unless told otherwise', () => {
     const set = messy();
-    assert.deepEqual(rules.sort(set), rules.sort(set, { devices: true, tracks: true, returns: true, scenes: true, lockMarker: '*' }));
+    assert.deepEqual(rules.sort(set), rules.sort(set, { devices: true, tracks: true, returns: true, scenes: true, clips: true, lockMarker: '*' }));
     assert.deepEqual(sorted(messy(), { devices: false, tracks: false, returns: false, scenes: false }), { go: [], stay: [] });
   });
 

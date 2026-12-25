@@ -34,6 +34,10 @@ const SWITCHES = [
     name: 'scenes', long: 'Find Scenes', text: 'Scenes', initial: 1, at: [82, 48, 72, 18],
     info: 'Look for empty, unnamed scenes below the last scene that holds a clip.',
   },
+  {
+    name: 'clips', long: 'Find Muted Clips', text: 'Muted clips', initial: 1, at: [6, 70, 148, 18],
+    info: 'Look for muted (deactivated) clips in the Session and the Arrangement. Clips in take lanes and on frozen tracks are never removed.',
+  },
 ];
 
 // Tabs and menus. `items` are the choices, in the order letting_go.js expects:
@@ -42,8 +46,8 @@ const CONTROLS = [
   {
     name: 'lock', kind: 'live.menu', long: 'Lock Marker',
     items: ['Ends in *', 'Ends in !', 'Ends in ~', 'Ends in +', 'No lock'], initial: 0,
-    at: [66, 74, 88, 18], label: ['Lock', [6, 74, 58, 18]],
-    info: 'A track, return or device whose name ends with this character is never removed. On a track, it also protects the devices on it.',
+    at: [66, 93, 88, 18], label: ['Lock', [6, 93, 58, 18]],
+    info: 'A track, return, device or clip whose name ends with this character is never removed. On a track, it also protects the devices and clips on it.',
   },
   {
     // Not stored: which list is showing is not part of the set, and Live
@@ -142,14 +146,14 @@ function describe(script, { remote = false } = {}) {
 
   let column = 0;
 
-  // The four "what to look for" switches. They are not asked for their value
+  // The "what to look for" switches. They are not asked for their value
   // at load (a bang would flip them); the script reads them itself.
   for (const control of SWITCHES) {
     const x = columnX(column++);
     const box = add({
       maxclass: 'live.text', mode: 1, text: control.text, texton: control.text,
       numinlets: 1, numoutlets: 2, outlettype: ['', ''],
-      patching_rect: [x, 160, 72, 18], ...shown(control.at),
+      patching_rect: [x, 160, Math.min(control.at[2], 104), 18], ...shown(control.at),
       ...parameter(control, {
         parameter_enum: ['off', 'on'], parameter_mmax: 1,
         parameter_initial_enable: 1, parameter_initial: [control.initial],

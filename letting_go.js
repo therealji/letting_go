@@ -28,6 +28,9 @@
  *   but not which control that automation moves. So a clip with automation
  *   protects every switched-off device on its track.
  *
+ *   A clip whose activator is off reads `muted` 1. Every clip in a clip slot
+ *   and in the Arrangement is asked; clips in take lanes are not.
+ *
  *   A read that fails comes back as null, never as a guess: the rules keep
  *   anything they are not sure about. Lists are read twice, as a count and as
  *   ids, and count as read only when the two agree.
@@ -40,6 +43,8 @@
  *
  * How it removes: by identity. Just before each deletion the thing's place is
  * looked up again from its id, so a deletion can never land on a neighbour.
+ * A Session clip goes through its slot, and only while that slot still holds
+ * that very clip; an Arrangement clip is handed to its track by id.
  * Every deletion of one "Let go" is made in the same call; Live folds what
  * one call changes into a single undo step.
  *
@@ -65,7 +70,7 @@ function createLettingGo(env) {
     var VIEWS = ['go', 'stay'];                    // the tab above the list
     var ON_OFF = 'Device On';                      // Live's name for a device's on/off switch
 
-    var settings = { devices: true, tracks: true, returns: true, scenes: true, lockMarker: '*' };
+    var settings = { devices: true, tracks: true, returns: true, scenes: true, clips: true, lockMarker: '*' };
     var view = 'go';
 
     var ready = false;
@@ -276,8 +281,6 @@ function createLettingGo(env) {
 
     // The devices with these ids (the `devices` of a track or chain, read by
     // whoever was aimed at it); null when that list could not be read.
-    // The devices with these ids (the `devices` of a track or chain, read by
-    // whoever was aimed at it); null when that list could not be read.
     // `parentPath` is where that track or chain is: "live_set tracks 3".
     function readDevices(list, parentId, parentPath) {
         var out = [];
@@ -369,38 +372,60 @@ function createLettingGo(env) {
         return (info.indexOf('take_lanes') === -1) ? [] : null;
     }
 
+    // One clip, with the reader on it: is it muted, and does it have any
+    // automation? A muted clip is written down for the rules with what they
+    // need to name it. Returns has_envelopes: true, false or null; with
+    // `known` (automation was already found on this track) it is not asked.
+    function readClip(id, track, where, slotId, scene, known) {
+        var muted = flag(id, 'muted');
+        var envelopes = known ? true : flag(id, 'has_envelopes');
+        if (muted === true) {
+            track.mutedClips.push({
+                id: id,
+                name: nameOf(id),
+                where: where,
+                slotId: slotId,
+                scene: scene,
+                start: (where === 'arrangement') ? number(id, 'start_time') : null
+            });
+        }
+        return envelopes;
+    }
+
     function readClips(track, path) {
         // The three lists first, while the reader is on the track (see aim).
         var slots = ids(track.id, 'clip_slots');
         var arrangement = ids(track.id, 'arrangement_clips');
         var lanes = takeLanes(track.id);
-        var sure = slots !== null;
+        var sure = slots !== null && arrangement !== null;
         var hasClips = false;
         var hasEnvelopes = false;
         var i, j, has, clip, envelopes, taken;
 
-        for (i = 0; sure && i < slots.length && !hasEnvelopes; i++) {
+        // Every clip in a slot and in the Arrangement is looked at, also once
+        // automation has been found: each has to say whether it is muted.
+        for (i = 0; slots !== null && i < slots.length; i++) {
             step(slots[i], path + ' clip_slots ' + i);
             has = flag(slots[i], 'has_clip');
             if (has === null) { sure = false; }
             if (has !== true) { continue; }
             hasClips = true;
             clip = child(slots[i], 'clip');
-            if (clip !== null) { step(clip, path + ' clip_slots ' + i + ' clip'); }
-            envelopes = (clip === null) ? null : flag(clip, 'has_envelopes');
+            if (clip === null) { sure = false; continue; }
+            step(clip, path + ' clip_slots ' + i + ' clip');
+            envelopes = readClip(clip, track, 'session', slots[i], i + 1, hasEnvelopes);
             if (envelopes === null) { sure = false; }
             if (envelopes === true) { hasEnvelopes = true; }
         }
-        if (!hasEnvelopes) {
-            if (arrangement === null) { sure = false; }
-            for (i = 0; arrangement !== null && i < arrangement.length && !hasEnvelopes; i++) {
-                hasClips = true;
-                step(arrangement[i], path + ' arrangement_clips ' + i);
-                envelopes = flag(arrangement[i], 'has_envelopes');
-                if (envelopes === null) { sure = false; }
-                if (envelopes === true) { hasEnvelopes = true; }
-            }
+        for (i = 0; arrangement !== null && i < arrangement.length; i++) {
+            hasClips = true;
+            step(arrangement[i], path + ' arrangement_clips ' + i);
+            envelopes = readClip(arrangement[i], track, 'arrangement', null, null, hasEnvelopes);
+            if (envelopes === null) { sure = false; }
+            if (envelopes === true) { hasEnvelopes = true; }
         }
+        // Take lanes hold takes. They count as clips and their automation
+        // counts, but they are never asked whether they are muted.
         if (!hasEnvelopes) {
             if (lanes === null) { sure = false; }
             for (i = 0; lanes !== null && i < lanes.length && !hasEnvelopes; i++) {
@@ -455,7 +480,8 @@ function createLettingGo(env) {
             inputFrom: undefined,
             outputTo: undefined,
             sends: [],
-            devices: null
+            devices: null,
+            mutedClips: []
         };
         var mixer = null;
         var canArm, devices;
@@ -515,8 +541,23 @@ function createLettingGo(env) {
         }
     }
 
+    // How many beats a bar has, from the song's time signature; null when
+    // Live did not say. Only used to say in which bar a clip starts.
+    function beatsPerBar() {
+        var top, bottom;
+        try {
+            top = toNumber(song.get('signature_numerator'));
+            bottom = toNumber(song.get('signature_denominator'));
+        } catch (e) {
+            return null;
+        }
+        return (top !== null && bottom !== null && top > 0 && bottom > 0) ? top * 4 / bottom : null;
+    }
+
     function readAll() {
-        var out = { ownDeviceId: ownDeviceId(), tracks: [], returns: [], master: null, scenes: [] };
+        var out = {
+            ownDeviceId: ownDeviceId(), beatsPerBar: beatsPerBar(), tracks: [], returns: [], master: null, scenes: []
+        };
         var tracks = idsVia(song, 'tracks');
         var returns = idsVia(song, 'return_tracks');
         var scenes = idsVia(song, 'scenes');
@@ -675,6 +716,25 @@ function createLettingGo(env) {
         return list !== null && list.indexOf(entry.id) === -1;
     }
 
+    // A clip in the Session goes through its slot, and only while the slot
+    // holds this very clip. One in the Arrangement is handed to its track.
+    function removeClip(entry) {
+        var list;
+        if (entry.where === 'session') {
+            if (flag(entry.slotId, 'has_clip') === false) { return true; }
+            if (child(entry.slotId, 'clip') !== entry.id) { return false; }
+            aim(entry.slotId).call('delete_clip');
+            return flag(entry.slotId, 'has_clip') === false;
+        }
+        if (entry.where !== 'arrangement') { return false; }
+        list = ids(entry.hostId, 'arrangement_clips');
+        if (list === null) { return false; }
+        if (list.indexOf(entry.id) === -1) { return true; }
+        aim(entry.hostId).call('delete_clip', 'id', parseInt(entry.id, 10));
+        list = ids(entry.hostId, 'arrangement_clips');
+        return list !== null && list.indexOf(entry.id) === -1;
+    }
+
     function removeFromSong(entry, property, method) {
         var list = idsVia(song, property);
         var index;
@@ -715,6 +775,7 @@ function createLettingGo(env) {
     function removeOne(entry, listed) {
         try {
             if (entry.kind === 'device') { return removeDevice(entry); }
+            if (entry.kind === 'clip') { return removeClip(entry); }
             if (entry.kind === 'group' && !groupHoldsOnly(entry.id, listed)) {
                 log('Letting Go: left the group ' + entry.label + ' alone: something in it is not on the list\n');
                 return false;
@@ -728,13 +789,13 @@ function createLettingGo(env) {
         }
     }
 
-    // Devices first, while every track still stands; then scenes, groups,
-    // tracks and returns. Groups go from the top down, each taking what it
-    // holds with it, so a track that went with its group counts as gone when
-    // its turn comes. Everything else goes from the bottom up.
+    // Clips and devices first, while every track still stands; then scenes,
+    // groups, tracks and returns. Groups go from the top down, each taking
+    // what it holds with it, so a track that went with its group counts as
+    // gone when its turn comes. Everything else goes from the bottom up.
     function removeAll(list) {
         var done = { removed: 0, failed: 0, log: [] };
-        var order = ['device', 'scene', 'group', 'track', 'return'];
+        var order = ['clip', 'device', 'scene', 'group', 'track', 'return'];
         var listed = {};
         var k, i, n, entry, gone;
         for (i = 0; i < list.length; i++) {
@@ -861,6 +922,14 @@ function createLettingGo(env) {
             } else {
                 locator.set('selected_track', 'id', parseInt(entry.hostId, 10));
                 if (entry.kind === 'device') { locator.call('select_device', 'id', parseInt(entry.id, 10)); }
+                if (entry.kind === 'clip') {
+                    // The slot is highlighted in the Session, and the clip is
+                    // what the Clip View shows when it is opened.
+                    if (entry.where === 'session') {
+                        locator.set('highlighted_clip_slot', 'id', parseInt(entry.slotId, 10));
+                    }
+                    locator.set('detail_clip', 'id', parseInt(entry.id, 10));
+                }
             }
             note('pick', { kind: entry.kind, id: entry.id, label: entry.label });
         } catch (e) {
@@ -878,6 +947,7 @@ function createLettingGo(env) {
         case 'tracks': settings.tracks = toNumber(value) !== 0; break;
         case 'returns': settings.returns = toNumber(value) !== 0; break;
         case 'scenes': settings.scenes = toNumber(value) !== 0; break;
+        case 'clips': settings.clips = toNumber(value) !== 0; break;
         case 'lock':
             n = parseInt(first(value), 10);
             if (n >= 0 && n < LOCK_MARKERS.length) { settings.lockMarker = LOCK_MARKERS[n]; }
@@ -953,7 +1023,7 @@ var lgHost = this;
 // ("lg_devices", "lg_lock", ...). Each one sends `setting <name> <value>` when
 // it changes. At load their values are also read straight from the controls,
 // so the script starts from what the device shows.
-var LG_CONTROLS = ['devices', 'tracks', 'returns', 'scenes', 'lock', 'view'];
+var LG_CONTROLS = ['devices', 'tracks', 'returns', 'scenes', 'clips', 'lock', 'view'];
 
 function lgReadControls() {
     var i, box, value, home;

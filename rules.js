@@ -7,12 +7,14 @@
  *
  *   sort(snapshot, options) -> { go: [item], stay: [item] }
  *
- *   item = { kind, id, label, why, parentId, hostId, position }
- *     kind      'device' | 'track' | 'group' | 'return' | 'scene'
+ *   item = { kind, id, label, why, parentId, hostId, where, slotId, position }
+ *     kind      'device' | 'track' | 'group' | 'return' | 'scene' | 'clip'
  *     label     where it is, for the list in the device: "Bass > EQ Eight"
  *     why       the reason, in a few words
  *     parentId  devices only: the track or chain that holds the device
  *     hostId    the track to show when the item is picked in the list
+ *     where     clips only: 'session' or 'arrangement'
+ *     slotId    Session clips only: the clip slot that holds the clip
  *
  * `go` is everything the device would remove. `stay` is only what would have
  * gone but for a rule that protects it, so the user can see what was spared
@@ -38,16 +40,25 @@
  *   scenes    empty, unnamed and below the last scene that holds a clip.
  *             Empty scenes between clips are often stop rows or spacers, so
  *             they are not touched.
+ *   clips     muted (deactivated), in the Session or the Arrangement. Kept
+ *             when the track is frozen. Clips in take lanes are takes, not
+ *             dead weight, and are never looked at. A track or scene that a
+ *             clip leaves empty is not dead weight until the next scan sees
+ *             it so.
  *
- * A name that ends with the lock marker protects a track, return or device,
- * and a locked track protects its devices.
+ * A name that ends with the lock marker protects a track, return, device or
+ * clip, and a locked track protects its devices and its clips.
  *
  * The snapshot:
  *
- *   { ownDeviceId, tracks: [track], returns: [track], master: track, scenes: [scene] }
+ *   { ownDeviceId, beatsPerBar, tracks: [track], returns: [track], master: track, scenes: [scene] }
+ *
+ *   beatsPerBar: from the song's time signature, to say in which bar an
+ *   Arrangement clip starts; null when Live did not say.
  *
  *   track  = { id, name, isGroup, groupId, armed, monitoring, frozen,
- *              hasClips, hasEnvelopes, inputFrom, outputTo, sends, devices }
+ *              hasClips, hasEnvelopes, inputFrom, outputTo, sends, devices,
+ *              mutedClips }
  *            groupId: null for a track outside any group, undefined when
  *            Live did not say. monitoring: 0 In, 1 Auto, 2 Off.
  *            inputFrom / outputTo are routing
@@ -60,6 +71,11 @@
  *            when it cannot be changed. chains: [{ id, name, devices }],
  *            or null when Live did not say what is inside a rack.
  *   scene  = { id, name, empty, tempo, signature }
+ *   clip   = { id, name, where, slotId, scene, start }
+ *            Only clips Live called muted are in a track's mutedClips.
+ *            where: 'session' (then slotId is its clip slot and scene the
+ *            number of its scene, from 1) or 'arrangement' (then start is
+ *            where it begins, in beats).
  *
  * Written in ES5, so it loads in [v8] and in the older [js].
  */
@@ -97,6 +113,7 @@ var LettingGoRules = (function () {
             tracks: o.tracks !== false,
             returns: o.returns !== false,
             scenes: o.scenes !== false,
+            clips: o.clips !== false,
             lockMarker: hasOwn(o, 'lockMarker') ? text(o.lockMarker) : '*'
         };
     }
@@ -438,6 +455,52 @@ var LettingGoRules = (function () {
             }
         }
 
+        // ------------------------------------------------------------ clips
+
+        // Why a muted clip has to stay, or null when it can go.
+        function clipStays(clip, host) {
+            if (clip.name === null || host.name === null) { return 'could not read its name'; }
+            if (isLocked(clip.name, o.lockMarker)) { return 'locked'; }
+            if (isLocked(host.name, o.lockMarker)) { return 'its track is locked'; }
+            if (host.frozen === true) { return 'its track is frozen'; }
+            if (host.frozen !== false) { return 'could not read its track'; }
+            return null;
+        }
+
+        // "scene 3" or "bar 17": where to look for the clip. Bars are counted
+        // with the song's time signature, as if it never changed.
+        function placeOf(clip) {
+            var perBar = snap.beatsPerBar;
+            if (clip.where === 'session') { return 'scene ' + clip.scene; }
+            if (typeof clip.start !== 'number' || !isFinite(clip.start)) { return 'Arrangement'; }
+            if (typeof perBar === 'number' && isFinite(perBar) && perBar > 0) {
+                return 'bar ' + (Math.floor(clip.start / perBar + 1e-9) + 1);
+            }
+            return 'beat ' + (Math.floor(clip.start + 1e-9) + 1);
+        }
+
+        function sortClips(host) {
+            var list = listOf(host.mutedClips);
+            var j, clip, session, label, why, extra;
+            for (j = 0; j < list.length; j++) {
+                clip = list[j];
+                session = clip.where === 'session';
+                // Without knowing where a clip is there is no way to remove
+                // that clip and no other, so it is not listed at all.
+                if (!session && clip.where !== 'arrangement') { continue; }
+                if (session && (clip.slotId === null || clip.slotId === undefined)) { continue; }
+                label = text(host.name) + SEPARATOR + (trimEnd(clip.name) || 'Clip') + ' (' + placeOf(clip) + ')';
+                extra = { hostId: text(host.id), where: clip.where };
+                if (session) { extra.slotId = text(clip.slotId); }
+                why = clipStays(clip, host);
+                if (why === null) {
+                    go.push(item('clip', clip, label, 'muted', extra));
+                } else {
+                    stay.push(item('clip', clip, label, why, extra));
+                }
+            }
+        }
+
         // --------------------------------------------------------- in order
 
         var goneReturns = o.returns ? sortReturns() : {};
@@ -456,15 +519,18 @@ var LettingGoRules = (function () {
         }
         if (o.tracks) { sortTracks(); }
         if (o.scenes) { sortScenes(); }
+        if (o.clips) {
+            for (i = 0; i < tracks.length; i++) { sortClips(tracks[i]); }
+        }
 
         go.sort(inListOrder);
         stay.sort(inListOrder);
         return { go: go, stay: stay };
     }
 
-    // Devices first, then tracks and groups, returns, scenes; each in the
-    // order of the set.
-    var KIND_ORDER = { device: 0, track: 1, group: 1, 'return': 2, scene: 3 };
+    // Devices first, then tracks and groups, returns, scenes, clips; each in
+    // the order of the set. Clips come last: there can be hundreds.
+    var KIND_ORDER = { device: 0, track: 1, group: 1, 'return': 2, scene: 3, clip: 4 };
 
     function inListOrder(a, b) {
         return (KIND_ORDER[a.kind] - KIND_ORDER[b.kind]) || (a.position - b.position);
@@ -486,7 +552,7 @@ var LettingGoRules = (function () {
 
     /** { device: 2, track: 1, ... } for a list of items; groups count as tracks. */
     function count(items) {
-        var out = { device: 0, track: 0, 'return': 0, scene: 0, total: 0 };
+        var out = { device: 0, track: 0, 'return': 0, scene: 0, clip: 0, total: 0 };
         var i, kind;
         for (i = 0; i < items.length; i++) {
             kind = items[i].kind === 'group' ? 'track' : items[i].kind;

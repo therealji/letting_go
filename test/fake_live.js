@@ -11,7 +11,8 @@
 // deleting at a place that does not exist, deleting the last track or scene,
 // deleting the only track in a group, deleting a device on a frozen track,
 // and reading an object that is gone (which Live answers with 1, and with 0
-// for a count, as if nothing were wrong).
+// for a count, as if nothing were wrong). Deleting a clip that is not muted,
+// or one on a frozen track, is Letting Go's own rule and is recorded too.
 // Every deletion is written to `deleted`, so a test can check exactly what
 // went and that nothing else did.
 //
@@ -47,7 +48,8 @@ class FakeLive {
     this.objects = new Map();
     this.nextId = 10;
     this.song = { type: 'song', id: SONG_ID };
-    this.view = { type: 'view', id: VIEW_ID, selectedTrack: 0, selectedScene: 0, selectedDevice: 0 };
+    this.view = { type: 'view', id: VIEW_ID, selectedTrack: 0, selectedScene: 0, selectedDevice: 0, detailClip: 0, highlightedSlot: 0 };
+    this.signature = [4, 4];  // the song's time signature
     this.objects.set(SONG_ID, this.song);
     this.objects.set(VIEW_ID, this.view);
     this.tracks = [];
@@ -110,8 +112,8 @@ class FakeLive {
     return chain;
   }
 
-  makeClip(envelopes) {
-    return this.register({ type: 'clip', envelopes: !!envelopes });
+  makeClip(envelopes, { muted = false, name = '', start = 0, id } = {}) {
+    return this.register({ type: 'clip', envelopes: !!envelopes, muted: !!muted, name, start }, id);
   }
 
   makeTrack(spec, kind, groupId = null) {
@@ -167,17 +169,33 @@ class FakeLive {
       const { clips = 0, envelopes = false, arrangement = 0, arrangementEnvelopes = false } = track.spec;
       const filled = Array.isArray(clips) ? clips : Array.from({ length: clips }, (_, i) => i);
       const withEnvelopes = envelopes === true ? filled : (Array.isArray(envelopes) ? envelopes : []);
+      // muted / arrangementMuted: true for every clip, or the places of the
+      // muted ones. clipNames / arrangementNames / clipIds / arrangementIds:
+      // by place. arrangementStarts: in beats; four bars apart otherwise.
+      const pick = (which, i) => which === true || (Array.isArray(which) && which.includes(i));
+      const at = (table, i, fallback) => (table && table[i] !== undefined ? table[i] : fallback);
       track.slots = this.scenes.map((_, i) => this.register({
         type: 'slot',
-        clip: !track.isGroup && filled.includes(i) ? this.makeClip(withEnvelopes.includes(i)) : null,
+        clip: !track.isGroup && filled.includes(i)
+          ? this.makeClip(withEnvelopes.includes(i), {
+            muted: pick(track.spec.muted, i), name: at(track.spec.clipNames, i, ''), id: at(track.spec.clipIds, i),
+          })
+          : null,
       }));
       for (let i = 0; i < arrangement; i++) {
-        track.arrangement.push(this.makeClip(arrangementEnvelopes === true || arrangementEnvelopes === i));
+        track.arrangement.push(this.makeClip(arrangementEnvelopes === true || arrangementEnvelopes === i, {
+          muted: pick(track.spec.arrangementMuted, i),
+          name: at(track.spec.arrangementNames, i, ''),
+          start: at(track.spec.arrangementStarts, i, i * 16),
+          id: at(track.spec.arrangementIds, i),
+        }));
       }
       // takeLanes: the number of clips in each take lane, e.g. [2, 0].
       track.takeLanes = (track.spec.takeLanes || []).map((count) => this.register({
         type: 'lane',
-        arrangement: Array.from({ length: count }, () => this.makeClip(track.spec.takeLaneEnvelopes === true)),
+        arrangement: Array.from({ length: count }, () => this.makeClip(track.spec.takeLaneEnvelopes === true, {
+          muted: track.spec.takeLaneMuted === true,
+        })),
       }));
     }
     for (const track of [...this.tracks, ...this.returns]) {
@@ -225,6 +243,18 @@ class FakeLive {
 
   sceneCount() {
     return this.scenes.length;
+  }
+
+  /** Every clip as "Track > name @ scene 2" or "@ beat 16" or "@ take lane", muted ones marked. */
+  clipNames() {
+    const out = [];
+    const say = (track, clip, place) => out.push(`${track.name} > ${clip.name || 'Clip'} @ ${place}${clip.muted ? ' (muted)' : ''}`);
+    for (const track of this.tracks) {
+      track.slots.forEach((slot, i) => { if (slot.clip) say(track, slot.clip, `scene ${i + 1}`); });
+      for (const clip of track.arrangement) say(track, clip, `beat ${clip.start}`);
+      for (const lane of track.takeLanes) for (const clip of lane.arrangement) say(track, clip, 'take lane');
+    }
+    return out;
   }
 
   /** Is this device switched on, and every rack around it too? */
@@ -390,6 +420,9 @@ class FakeLive {
     const regular = target.type === 'track' && target.kind === 'track';
     switch (`${target.type}.${property}`) {
       case 'song.master_track': return ['id', this.master.id];
+      case 'song.signature_numerator': return [this.signature[0]];
+      case 'song.signature_denominator': return [this.signature[1]];
+      case 'clip.name':
       case 'track.name':
       case 'device.name':
       case 'chain.name':
@@ -410,6 +443,8 @@ class FakeLive {
       case 'slot.has_clip': return [target.clip ? 1 : 0];
       case 'slot.clip': return ['id', target.clip ? target.clip.id : 0];
       case 'clip.has_envelopes': return [target.envelopes ? 1 : 0];
+      case 'clip.muted': return [target.muted ? 1 : 0];
+      case 'clip.start_time': return [target.start];
       case 'device.class_name': return [target.className];
       case 'device.can_have_chains': return [target.chains === null ? 0 : 1];
       case 'device.is_active':
@@ -426,6 +461,8 @@ class FakeLive {
       case 'scene.time_signature_enabled': return [target.signature ? 1 : 0];
       case 'view.selected_track': return ['id', target.selectedTrack];
       case 'view.selected_scene': return ['id', target.selectedScene];
+      case 'view.detail_clip': return ['id', target.detailClip];
+      case 'view.highlighted_clip_slot': return ['id', target.highlightedSlot];
       default: return this.unavailable(target, property);
     }
   }
@@ -463,6 +500,12 @@ class FakeLive {
       this.objects.set(object.mixer.id, object.mixer);
       for (const send of object.mixer.sends) this.remember(send);
     }
+  }
+
+  // Letting Go's own rules for clips; Live itself would let these through.
+  clipRules(clip, track) {
+    if (!clip.muted) this.violations.push(`deleted the clip ${clip.name || clip.id} on ${track.name}, which is not muted`);
+    if (track.frozen) this.violations.push(`deleted a clip on ${track.name}, which is frozen`);
   }
 
   record(what, object, restore) {
@@ -562,6 +605,32 @@ class FakeLive {
       });
       return;
     }
+    if (target.type === 'slot' && method === 'delete_clip') {
+      const gone = target.clip;
+      if (!gone) { this.violations.push('delete_clip on a slot that holds no clip'); return; }
+      this.clipRules(gone, this.tracks.find((track) => track.slots.includes(target)));
+      target.clip = null;
+      this.forget(gone);
+      this.record('clip', gone, () => {
+        target.clip = gone;
+        this.remember(gone);
+      });
+      return;
+    }
+    if (target.type === 'track' && method === 'delete_clip') {
+      // Live takes the clip as "id", n.
+      const place = args[0] === 'id' ? target.arrangement.findIndex((clip) => clip.id === Number(args[1])) : -1;
+      if (place === -1) { this.violations.push(`delete_clip ${args.join(' ')}: no such clip in the Arrangement of ${target.name}`); return; }
+      const gone = target.arrangement[place];
+      this.clipRules(gone, target);
+      target.arrangement.splice(place, 1);
+      this.forget(gone);
+      this.record('clip', gone, () => {
+        target.arrangement.splice(place, 0, gone);
+        this.remember(gone);
+      });
+      return;
+    }
     if (target.type === 'view' && method === 'select_device') {
       target.selectedDevice = Number(args[args.length - 1]);
       return;
@@ -573,6 +642,8 @@ class FakeLive {
     const id = Number(values[values.length - 1]);
     if (target.type === 'view' && property === 'selected_track') { target.selectedTrack = id; return; }
     if (target.type === 'view' && property === 'selected_scene') { target.selectedScene = id; return; }
+    if (target.type === 'view' && property === 'detail_clip') { target.detailClip = id; return; }
+    if (target.type === 'view' && property === 'highlighted_clip_slot') { target.highlightedSlot = id; return; }
     throw new Error(`fake Live cannot set "${property}" on a ${target.type}`);
   }
 

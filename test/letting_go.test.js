@@ -643,6 +643,187 @@ describe('scenes', () => {
   });
 });
 
+describe('muted clips', () => {
+  // Scene 3 is empty but sits above a clip, so it is not dead weight.
+  const parked = () => ({
+    tracks: [
+      track('Bass', {
+        id: 'bass', clips: [0, 1, 3], muted: [1, 3], clipNames: { 1: 'Old riff' }, clipIds: { 1: 'riff' },
+        arrangement: 3, arrangementMuted: [1], arrangementNames: { 1: 'Take 2' }, arrangementStarts: [0, 64, 96],
+        arrangementIds: { 1: 'take' }, devices: [on('Saturator')],
+      }),
+      track('Vox', { clips: 1, muted: true, takeLanes: [2], takeLaneMuted: true, devices: [on('EQ Eight')] }),
+      track('Keys', { clips: 2, devices: [on('Piano')] }),
+    ],
+    scenes: 4,
+  });
+  const LISTED = [
+    'Bass > Old riff (scene 2): muted',
+    'Bass > Clip (scene 4): muted',
+    'Bass > Take 2 (bar 17): muted',
+    'Vox > Clip (scene 1): muted',
+  ];
+
+  it('are listed, from the Session and the Arrangement, but not from take lanes', () => {
+    const { live, press, toGo, kept } = boot(parked());
+    assert.equal(press('scan'), '4 to go');
+    assert.deepEqual(toGo(), LISTED);
+    assert.deepEqual(kept(), []);
+    assert.deepEqual(live.list, LISTED);
+    assert.deepEqual(live.deleted, []);
+  });
+
+  it('go with Let go, and nothing else does', () => {
+    const { live, press } = boot(parked());
+    press('scan');
+    assert.equal(press('letGo'), 'Removed 4');
+    assert.deepEqual(live.deleted.map((gone) => gone.what), ['clip', 'clip', 'clip', 'clip']);
+    assert.deepEqual(live.clipNames(), [
+      'Bass > Clip @ scene 1', 'Bass > Clip @ beat 0', 'Bass > Clip @ beat 96',
+      'Vox > Clip @ take lane (muted)', 'Vox > Clip @ take lane (muted)',
+      'Keys > Clip @ scene 1', 'Keys > Clip @ scene 2',
+    ]);
+    assert.deepEqual(live.names(), ['Bass', 'Vox', 'Keys']);
+  });
+
+  it('come back with one undo', () => {
+    const { live, press } = boot(parked());
+    const before = live.clipNames();
+    press('scan');
+    press('letGo');
+    assert.equal(live.undo(), 4);
+    assert.deepEqual(live.clipNames(), before);
+  });
+
+  it('are left alone when they were switched back on after the scan', () => {
+    const { live, press } = boot(parked());
+    press('scan');
+    live.user(() => { live.thing('riff').muted = false; });
+    assert.equal(press('letGo'), 'Removed 3, 1 had changed');
+    assert.ok(live.clipNames().includes('Bass > Old riff @ scene 2'));
+  });
+
+  it('are removed by identity: another clip in the same slot is not the clip that was listed', () => {
+    const { live, press } = boot(parked());
+    press('scan');
+    live.user(() => {
+      const slot = live.tracks[0].slots[1];
+      live.forget(slot.clip);
+      slot.clip = live.makeClip(false, { muted: true, name: 'New idea' });
+      const [, old] = live.tracks[0].arrangement;
+      live.forget(old);
+      live.tracks[0].arrangement[1] = live.makeClip(false, { muted: true, name: 'New take', start: 64 });
+    });
+    assert.equal(press('letGo'), 'Removed 2, 2 had changed');
+    assert.ok(live.clipNames().includes('Bass > New idea @ scene 2 (muted)'));
+    assert.ok(live.clipNames().includes('Bass > New take @ beat 64 (muted)'));
+  });
+
+  it('stay when locked, on a locked track, or on a frozen track', () => {
+    const { live, press, toGo, kept } = boot({
+      tracks: [
+        track('Bass', { clips: 2, muted: true, clipNames: { 0: 'Riff*' }, devices: [on('Saturator')] }),
+        track('Vox*', { arrangement: 1, arrangementMuted: true, devices: [on('EQ Eight')] }),
+        track('Keys', { clips: 1, muted: true, frozen: true, devices: [on('Piano')] }),
+      ],
+      scenes: 2,
+    });
+    press('scan');
+    assert.deepEqual(toGo(), ['Bass > Clip (scene 2): muted']);
+    assert.deepEqual(kept(), [
+      'Bass > Riff* (scene 1): locked',
+      'Vox* > Clip (bar 1): its track is locked',
+      'Keys > Clip (scene 1): its track is frozen',
+    ]);
+    assert.equal(press('letGo'), 'Removed 1');
+    assert.equal(live.clipNames().length, 3);
+  });
+
+  it('leave their track and scene to the list that Let go shows afterwards', () => {
+    const { press, toGo } = boot({
+      tracks: [track('Keys', { clips: 1, devices: [on('Piano')] }), track('Idea', { clips: [1], muted: true })],
+      scenes: 2,
+    });
+    press('scan');
+    assert.deepEqual(toGo(), ['Idea > Clip (scene 2): muted']);
+    assert.equal(press('letGo'), 'Removed 1');
+    assert.deepEqual(toGo(), ['Track Idea: no clips, no devices', 'Scene 2: empty, below the last clip']);
+    assert.equal(press('letGo'), 'Removed 2');
+  });
+
+  it('with automation protect the devices on their track until they are gone', () => {
+    const { press, toGo, kept } = boot({
+      tracks: [track('Bass', { clips: 2, muted: [1], envelopes: [1], devices: [off('Utility')] })],
+      scenes: 2,
+    });
+    press('scan');
+    assert.deepEqual(toGo(), ['Bass > Clip (scene 2): muted']);
+    assert.deepEqual(kept(), ['Bass > Utility: a clip on its track has automation']);
+    press('letGo');
+    assert.deepEqual(toGo(), ['Bass > Utility: switched off', 'Scene 2: empty, below the last clip']);
+  });
+
+  it('are not listed when Live will not say whether they are muted', () => {
+    const { live, press, toGo } = boot(parked());
+    live.silence((object, property) => object.type === 'clip' && property === 'muted');
+    assert.equal(press('scan'), 'Nothing to let go');
+    assert.deepEqual(toGo(), []);
+    assert.equal(press('letGo'), 'Nothing to let go');
+  });
+
+  it('are kept when Live will not say their name', () => {
+    const { live, press, toGo, kept } = boot(parked());
+    live.silence((object, property) => object.type === 'clip' && property === 'name');
+    press('scan');
+    assert.deepEqual(toGo(), []);
+    assert.equal(kept().length, 4);
+    assert.ok(kept().every((line) => line.endsWith(': could not read its name')));
+  });
+
+  it('say where they start by the time signature, or in beats when Live does not give one', () => {
+    const waltz = boot(parked());
+    waltz.live.signature = [3, 4];
+    waltz.press('scan');
+    assert.equal(waltz.toGo()[2], 'Bass > Take 2 (bar 22): muted');
+    const mute = boot(parked());
+    mute.live.silence((object, property) => property === 'signature_numerator');
+    mute.press('scan');
+    assert.equal(mute.toGo()[2], 'Bass > Take 2 (beat 65): muted');
+  });
+
+  it('come off the lists with the Muted clips switch', () => {
+    const { live, device, press } = boot(parked());
+    press('scan');
+    device.setting('clips', 0);
+    assert.equal(live.status, 'Nothing to let go');
+    assert.equal(press('letGo'), 'Nothing to let go');
+    device.setting('clips', 1);
+    assert.equal(live.status, '4 to go');
+    assert.deepEqual(live.deleted, []);
+  });
+
+  it('are shown in Live when their line is picked', () => {
+    const { live, device, press } = boot(parked());
+    press('scan');
+    device.pick(0);                                   // Bass > Old riff (scene 2)
+    assert.equal(live.view.selectedTrack, live.thing('bass').id);
+    assert.equal(live.view.highlightedSlot, live.tracks[0].slots[1].id);
+    assert.equal(live.view.detailClip, live.thing('riff').id);
+    device.pick(2);                                   // Bass > Take 2 (bar 17)
+    assert.equal(live.view.detailClip, live.thing('take').id);
+    assert.equal(live.view.highlightedSlot, live.tracks[0].slots[1].id, 'an Arrangement clip has no slot to highlight');
+    assert.deepEqual(live.deleted, []);
+  });
+
+  it('are each aimed at once, like everything else', () => {
+    const { live, press } = boot(parked());
+    live.aims.clear();
+    press('scan');
+    assert.deepEqual([...live.aims].filter(([, times]) => times > 1), []);
+    assert.equal(live.calls.byId, 0);
+  });
+});
+
 describe('when Live answers in a way that was not expected', () => {
   it('reads routing sent as an object as well as Live\'s JSON text', () => {
     const { press, kept } = boot({ tracks: [track('Bass', { clips: 1, output: 'Bus' }), track('Bus')], scenes: 1 }, { options: { routing: 'object' } });
@@ -991,9 +1172,9 @@ describe('report', () => {
     press('scan');
     press('letGo');
     const info = device.report();
-    assert.deepEqual(info.settings, { devices: true, tracks: true, returns: true, scenes: true, lockMarker: '*' });
+    assert.deepEqual(info.settings, { devices: true, tracks: true, returns: true, scenes: true, clips: true, lockMarker: '*' });
     assert.equal(info.removed, 8);
-    assert.deepEqual(info.kept, { device: 1, track: 0, return: 0, scene: 0, total: 1 });
+    assert.deepEqual(info.kept, { device: 1, track: 0, return: 0, scene: 0, clip: 0, total: 1 });
     assert.match(live.console[live.console.length - 1], /^Letting Go: \{/);
   });
 });

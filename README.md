@@ -2,14 +2,14 @@
 
 A Max for Live device that finds the dead weight in a Live set and removes it
 when you say so: devices that are switched off, tracks with nothing on them,
-return tracks nothing sends to, and empty scenes at the bottom of the Session
-View.
+return tracks nothing sends to, empty scenes at the bottom of the Session
+View, and muted clips.
 
 It never removes anything by itself. **Scan** lists what it found and changes
 nothing. **Let go** removes what is on that list, and one undo brings it back.
 
 > **Checked in Live 12.4.17 on macOS**, on copies of one of Live's demo songs
-> grown to 116 tracks, and tested against a simulated Live (193 tests). What
+> grown to 116 tracks, and tested against a simulated Live (219 tests). What
 > was tried and what was not is under [Checked in Live](#checked-in-live). Try
 > it on a copy of a set first.
 
@@ -45,7 +45,8 @@ It is an audio effect that passes audio through unchanged.
 1. Press **Scan**. The list fills with what can go, one line each, with the
    reason: `Bass > Utility: switched off`. A device inside a rack is shown by
    its track and its own name, `Bass > ... > Utility`, so that the reason fits.
-2. Click a line to see that track, device or scene in Live.
+2. Click a line to see that track, device or scene in Live. A clip opens in
+   the Clip View.
 3. Switch the tab above the list to **Kept** to see what would have gone but
    is protected, and why: `Vox > Auto Filter: its on/off is automated`.
 4. Press **Let go**. Everything on the To go list is removed.
@@ -67,8 +68,8 @@ its own. Changing a switch or the Lock menu does, like any device control.
 
 | Control | What it does |
 | --- | --- |
-| Devices, Tracks, Returns, Scenes | What to look for. All four start on. Switching one off takes its kind off the lists at once. |
-| Lock | The lock marker: a name ending in `*` (or `!`, `~`, `+`) protects that thing. `No lock` switches this off. |
+| Devices, Tracks, Returns, Scenes, Muted clips | What to look for. All five start on. Switching one off takes its kind off the lists at once. |
+| Lock | The lock marker: a name ending in `*` (or `!`, `~`, `+`) protects that track, return, device or clip. `No lock` switches this off. |
 | To go / Kept | Which list is showing. |
 | Scan | Look through the set. Changes nothing. |
 | Let go | Remove what is on the To go list. |
@@ -82,11 +83,20 @@ its own. Changing a switch or the Lock menu does, like any device control.
 | Group | everything inside it goes, and it holds no device | anything inside it stays; it holds a device |
 | Return | every send to it, from tracks and from other returns, is all the way down | a send to it is automated; any clip in the set has automation; a track is routed to it |
 | Scene | it is empty, unnamed, and below the last scene that holds a clip | it has a name, a tempo or a time signature |
+| Clip | it is muted (its activator is off), in the Session or the Arrangement | its track is frozen; it is in a take lane |
 
 Also:
 
-- **Locked names stay.** A locked track protects the devices on it, and a
-  locked group protects the tracks inside it.
+- **Locked names stay.** A locked track protects the devices and the clips
+  on it, and a locked group protects the tracks inside it.
+- **Muted clips are listed last**, one line each, with the scene or the bar
+  they are in: `Bass > Take 2 (bar 17): muted`. Bars are counted with the
+  song's time signature, as if it never changed.
+- **A clip that goes can leave its track or scene empty.** Those do not go in
+  the same pass. They are on the list Let go shows afterwards, and a second
+  Let go removes them.
+- **Only the clip leaves the set.** An audio clip's file stays on disk.
+- **Muted notes inside a MIDI clip and muted tracks are not looked at.**
 - **A switched-off rack goes as one thing.** A rack that is on is looked
   into, chain by chain.
 - **Empty scenes between clips are not touched.** They are often stop rows or
@@ -151,7 +161,9 @@ deletes the tracks inside it.
   116 tracks with 1,080 devices. The first scan after a big change to the set
   took longer, up to 6 seconds. Let go reads the set again before and after it
   removes, so it takes longer than a scan: about 6 seconds on the 116-track
-  set to remove two empty tracks.
+  set to remove two empty tracks. Every clip is asked whether it is muted:
+  300 clips on one track added 0.1 seconds to a scan, and Let go removed the
+  150 muted ones in about a second.
 - **The last line showing in the list can be cut in half.** The list scrolls.
 - **Two Let go passes in a row are one undo**, as described under Use.
 
@@ -198,12 +210,21 @@ What Live confirmed:
 - **A large set.** The demo song was grown to 60 and then 116 tracks by
   duplicating tracks; the times are under Limitations. The lists matched what
   the smaller set gave, and Let go and undo worked there.
+- **Muted clips.** In a blank set, muted MIDI clips in clip slots and in the
+  Arrangement were listed and removed, the clips that were not muted stayed,
+  and a clip named `Keep*` was kept. One undo brought them all back, with
+  their names and still muted: three clips in one test, 153 in another. The
+  Muted clips switch was clicked with the mouse, and a click on a clip's line
+  opened it in the Clip View.
 - **Groups.** Live refused to delete the only track left in a group, which
   is why a group now goes as a whole and a group that stays keeps one track.
   Both were tried again in Live after the change.
 
 Not checked:
 
+- **Muted audio clips, and muted clips on a frozen track or in a take lane.**
+  The clips tried in Live were MIDI clips on ordinary tracks; the other cases
+  ran against the simulated Live only.
 - **A Max for Live device taking over a switch.** Only rack macros were tried.
 - **With the audio engine on, or while the song plays.**
 - **A real project.** The large set was one demo song with its tracks
